@@ -15,11 +15,11 @@ on:
       DEVICE_TREE_URL:
         description: 'DEVICE_TREE_URL'
         required: true
-        default: ''
+        default: 'https://github.com/QCerberusQ/OFRP-android_device_xiaomi_rothko'
       DEVICE_TREE_BRANCH:
         description: 'DEVICE_TREE_BRANCH'
         required: true
-        default: ''
+        default: 'fox_16.0'
       DEVICE_PATH:
         description: 'DEVICE_PATH'
         required: true
