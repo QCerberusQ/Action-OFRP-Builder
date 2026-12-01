@@ -178,6 +178,53 @@ jobs:
         echo "== resulting diff =="
         diff -u "$F.orig" "$F" || true
       working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Patch update_engine recovery non-snapshot fallback
+      run: |
+        set -euo pipefail
+        SRC="${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}"
+        F="$SRC/system/update_engine/aosp/dynamic_partition_control_android.cc"
+        test -f "$F" || { echo "FATAL: $F not found"; exit 1; }
+        cp "$F" "$F.orig"
+
+        python3 - "$F" <<'PY'
+        import io, sys
+        p = sys.argv[1]
+        s = io.open(p, encoding='utf-8').read()
+
+        old = (
+            '  TEST_AND_RETURN_FALSE(PrepareDynamicPartitionsForUpdate(\n'
+            '      source_slot, target_slot, manifest, delete_source));\n'
+            '\n'
+            '  if (required_size != nullptr) {'
+        )
+        new = (
+            '  TEST_AND_RETURN_FALSE(PrepareDynamicPartitionsForUpdate(\n'
+            '      source_slot, target_slot, manifest, delete_source));\n'
+            '\n'
+            '  if (delete_source) {\n'
+            '    // OFRP: PrepareSnapshotPartitionsForUpdate failed in recovery and\n'
+            '    // CancelUpdate() removed /metadata/ota/snapshots/*. Clear\n'
+            '    // target_supports_snapshot_ so MapPartitionInternal() uses\n'
+            '    // CreateLogicalPartition() instead of MapUpdateSnapshot().\n'
+            '    target_supports_snapshot_ = false;\n'
+            '  }\n'
+            '\n'
+            '  if (required_size != nullptr) {'
+        )
+        n = s.count(old)
+        if n != 1:
+            print(f'FATAL: expected 1 anchor match, found {n}')
+            sys.exit(1)
+
+        s = s.replace(old, new, 1)
+        io.open(p, 'w', encoding='utf-8', newline='\n').write(s)
+        print('applied: recovery-fallback-disable-snapshot-map')
+        PY
+
+        echo "== resulting diff =="
+        diff -u "$F.orig" "$F" || true
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
    
     - name: Building recovery
       run: |
