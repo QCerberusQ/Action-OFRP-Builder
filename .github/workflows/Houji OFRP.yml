@@ -225,6 +225,70 @@ jobs:
         echo "== resulting diff =="
         diff -u "$F.orig" "$F" || true
       working-directory: ${{ steps.pwd.outputs.workspace-folder }}
+
+    - name: Patch liblp multi-block-device extent validation (super + cust)
+      run: |
+        set -euo pipefail
+        SRC="${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}"
+        F="$SRC/system/core/fs_mgr/liblp/writer.cpp"
+        test -f "$F" || { echo "FATAL: $F not found"; exit 1; }
+        cp "$F" "$F.orig"
+
+        python3 - "$F" <<'PY'
+        import io, sys
+        p = sys.argv[1]
+        s = io.open(p, encoding='utf-8').read()
+
+        old = (
+            '    // Make sure all linear extents have a valid range.\n'
+            '    uint64_t last_sector = super_device->size / LP_SECTOR_SIZE;\n'
+            '    for (const auto& extent : metadata.extents) {\n'
+            '        if (extent.target_type == LP_TARGET_TYPE_LINEAR) {\n'
+            '            uint64_t physical_sector = extent.target_data;\n'
+            '            if (physical_sector < super_device->first_logical_sector ||\n'
+            '                physical_sector + extent.num_sectors > last_sector) {\n'
+            '                LERROR << "Extent table entry is out of bounds.";\n'
+            '                return false;\n'
+            '            }\n'
+            '        }\n'
+            '    }'
+        )
+        new = (
+            '    // Make sure all linear extents have a valid range on their backing\n'
+            '    // block device (Xiaomi HyperOS pools super + cust in block_devices,\n'
+            '    // where cust has a smaller first_logical_sector than super_device).\n'
+            '    for (const auto& extent : metadata.extents) {\n'
+            '        if (extent.target_type == LP_TARGET_TYPE_LINEAR) {\n'
+            '            uint32_t device_index = extent.target_source;\n'
+            '            if (device_index >= metadata.block_devices.size()) {\n'
+            '                LERROR << "Extent table entry references invalid block device "\n'
+            '                       << device_index;\n'
+            '                return false;\n'
+            '            }\n'
+            '            const auto& block_device = metadata.block_devices[device_index];\n'
+            '            uint64_t last_sector = block_device.size / LP_SECTOR_SIZE;\n'
+            '            uint64_t physical_sector = extent.target_data;\n'
+            '            if (physical_sector < block_device.first_logical_sector ||\n'
+            '                physical_sector + extent.num_sectors > last_sector) {\n'
+            '                LERROR << "Extent table entry is out of bounds.";\n'
+            '                return false;\n'
+            '            }\n'
+            '        }\n'
+            '    }'
+        )
+        n = s.count(old)
+        if n != 1:
+            print(f'FATAL: expected 1 anchor match, found {n}')
+            sys.exit(1)
+
+        s = s.replace(old, new, 1)
+        io.open(p, 'w', encoding='utf-8', newline='\n').write(s)
+        print('applied: liblp-multi-block-device-extent-bounds')
+        PY
+
+        echo "== resulting diff =="
+        diff -u "$F.orig" "$F" || true
+      working-directory: ${{ steps.pwd.outputs.workspace-folder }}
    
     - name: Building recovery
       run: |
