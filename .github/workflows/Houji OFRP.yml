@@ -179,7 +179,7 @@ jobs:
         diff -u "$F.orig" "$F" || true
       working-directory: ${{ steps.pwd.outputs.workspace-folder }}
 
-    - name: Patch update_engine recovery non-snapshot fallback
+    - name: Patch update_engine recovery direct-write (skip VAB snapshots)
       run: |
         set -euo pipefail
         SRC="${{ steps.pwd.outputs.workspace-folder }}/fox_${{ github.event.inputs.MANIFEST_BRANCH }}"
@@ -191,35 +191,199 @@ jobs:
         import io, sys
         p = sys.argv[1]
         s = io.open(p, encoding='utf-8').read()
+        done = []
 
-        old = (
-            '  TEST_AND_RETURN_FALSE(PrepareDynamicPartitionsForUpdate(\n'
-            '      source_slot, target_slot, manifest, delete_source));\n'
-            '\n'
-            '  if (required_size != nullptr) {'
-        )
-        new = (
-            '  TEST_AND_RETURN_FALSE(PrepareDynamicPartitionsForUpdate(\n'
-            '      source_slot, target_slot, manifest, delete_source));\n'
-            '\n'
-            '  if (delete_source) {\n'
-            '    // OFRP: PrepareSnapshotPartitionsForUpdate failed in recovery and\n'
-            '    // CancelUpdate() removed /metadata/ota/snapshots/*. Clear\n'
-            '    // target_supports_snapshot_ so MapPartitionInternal() uses\n'
-            '    // CreateLogicalPartition() instead of MapUpdateSnapshot().\n'
-            '    target_supports_snapshot_ = false;\n'
-            '  }\n'
-            '\n'
-            '  if (required_size != nullptr) {'
-        )
-        n = s.count(old)
-        if n != 1:
-            print(f'FATAL: expected 1 anchor match, found {n}')
-            sys.exit(1)
+        if 'static bool IsIncrementalUpdate(' not in s:
+            # fox_14.1: backport Android 16 IsIncrementalUpdate + skip_snapshot_creation
+            h1_old = (
+                'bool DynamicPartitionControlAndroid::PreparePartitionsForUpdate(\n'
+                '    uint32_t source_slot,'
+            )
+            h1_new = (
+                'static bool IsIncrementalUpdate(const DeltaArchiveManifest& manifest) {\n'
+                '  const auto& partitions = manifest.partitions();\n'
+                '  return std::any_of(partitions.begin(), partitions.end(), [](const auto& p) {\n'
+                '    return p.has_old_partition_info();\n'
+                '  });\n'
+                '}\n'
+                '\n'
+                'bool DynamicPartitionControlAndroid::PreparePartitionsForUpdate(\n'
+                '    uint32_t source_slot,'
+            )
+            if s.count(h1_old) != 1:
+                print(f'FATAL: h1 anchor count={s.count(h1_old)}'); sys.exit(1)
+            s = s.replace(h1_old, h1_new, 1)
+            done.append('1-is-incremental-helper')
 
-        s = s.replace(old, new, 1)
+            h2_old = (
+                '    if (target_supports_snapshot_) {\n'
+                '      if (PrepareSnapshotPartitionsForUpdate(\n'
+                '              source_slot, target_slot, manifest, required_size)) {\n'
+                '        return true;\n'
+                '      }\n'
+                '\n'
+                '      // Virtual A/B device doing Virtual A/B update in Android mode must use\n'
+                '      // snapshots.\n'
+                '      if (!IsRecovery()) {\n'
+                '        LOG(ERROR) << "PrepareSnapshotPartitionsForUpdate failed in Android "\n'
+                '                   << "mode";\n'
+                '        return false;\n'
+                '      }\n'
+                '\n'
+                '      delete_source = true;\n'
+                '      LOG(INFO) << "PrepareSnapshotPartitionsForUpdate failed in recovery. "\n'
+                '                << "Attempt to overwrite existing partitions if possible";\n'
+                '    } else {\n'
+                '      // Downgrading to an non-Virtual A/B build or is secondary OTA.\n'
+                '      LOG(INFO) << "Using regular A/B on Virtual A/B because package disabled "\n'
+                '                << "snapshots.";\n'
+                '    }\n'
+                '\n'
+                '    // In recovery, if /metadata is not mounted, it is likely that metadata\n'
+                '    // partition is erased and not formatted yet. After sideloading, when\n'
+                '    // rebooting into the new version, init will erase metadata partition,\n'
+                '    // hence the failure of CancelUpdate() can be ignored here.\n'
+                '    // However, if metadata is mounted and CancelUpdate fails, sideloading\n'
+                '    // should not proceed because during next boot, snapshots will overlay on\n'
+                '    // the devices incorrectly.\n'
+                '    if (ExpectMetadataMounted()) {\n'
+                '      TEST_AND_RETURN_FALSE(snapshot_->CancelUpdate());\n'
+                '    } else {\n'
+                '      LOG(INFO) << "Skip canceling previous update because metadata is not "\n'
+                '                << "mounted";\n'
+                '    }'
+            )
+            h2_new = (
+                '    bool skip_snapshot_creation = false;\n'
+                '    if (target_supports_snapshot_) {\n'
+                '      skip_snapshot_creation =\n'
+                '          IsRecovery() && !IsIncrementalUpdate(manifest) &&\n'
+                '          GetBoolProperty("ro.virtual_ab.skip_snapshot_creation", true);\n'
+                '      if (!skip_snapshot_creation) {\n'
+                '        if (PrepareSnapshotPartitionsForUpdate(\n'
+                '                source_slot, target_slot, manifest, required_size)) {\n'
+                '          return true;\n'
+                '        }\n'
+                '      } else {\n'
+                '        LOG(INFO) << "OFRP: Skipping VAB snapshot creation in recovery for "\n'
+                '                     "full OTA; writing directly to super.";\n'
+                '      }\n'
+                '\n'
+                '      // Virtual A/B device doing Virtual A/B update in Android mode must use\n'
+                '      // snapshots.\n'
+                '      if (!IsRecovery()) {\n'
+                '        LOG(ERROR) << "PrepareSnapshotPartitionsForUpdate failed in Android "\n'
+                '                   << "mode";\n'
+                '        return false;\n'
+                '      }\n'
+                '\n'
+                '      delete_source = true;\n'
+                '      if (!skip_snapshot_creation) {\n'
+                '        LOG(INFO) << "PrepareSnapshotPartitionsForUpdate failed in recovery. "\n'
+                '                  << "Attempt to overwrite existing partitions if possible";\n'
+                '      }\n'
+                '    } else {\n'
+                '      // Downgrading to an non-Virtual A/B build or is secondary OTA.\n'
+                '      LOG(INFO) << "Using regular A/B on Virtual A/B because package disabled "\n'
+                '                << "snapshots.";\n'
+                '    }\n'
+                '\n'
+                '    // In recovery, if /metadata is not mounted, it is likely that metadata\n'
+                '    // partition is erased and not formatted yet. After sideloading, when\n'
+                '    // rebooting into the new version, init will erase metadata partition,\n'
+                '    // hence the failure of CancelUpdate() can be ignored here.\n'
+                '    // However, if metadata is mounted and CancelUpdate fails, sideloading\n'
+                '    // should not proceed because during next boot, snapshots will overlay on\n'
+                '    // the devices incorrectly.\n'
+                '    if (ExpectMetadataMounted()) {\n'
+                '      TEST_AND_RETURN_FALSE(snapshot_->CancelUpdate());\n'
+                '    } else {\n'
+                '      LOG(INFO) << "Skip canceling previous update because metadata is not "\n'
+                '                << "mounted";\n'
+                '    }\n'
+                '\n'
+                '    if (delete_source) {\n'
+                '      // Make subsequent calls treat /metadata as unmounted so target\n'
+                '      // partitions are mapped with CreateLogicalPartition() directly on\n'
+                '      // super (+ cust) instead of dm-snapshot / /data COW images.\n'
+                '      // Done after CancelUpdate() so stale /metadata/ota state is cleared.\n'
+                '      metadata_device_ = nullptr;\n'
+                '    }'
+            )
+            if s.count(h2_old) != 1:
+                print(f'FATAL: h2 anchor count={s.count(h2_old)}'); sys.exit(1)
+            s = s.replace(h2_old, h2_new, 1)
+            done.append('2-skip-snapshot-and-clear-metadata-device')
+
+            h3_old = (
+                'bool DynamicPartitionControlAndroid::UnmapAllPartitions() {\n'
+                '  snapshot_->UnmapAllSnapshots();'
+            )
+            h3_new = (
+                'bool DynamicPartitionControlAndroid::UnmapAllPartitions() {\n'
+                '  if (ExpectMetadataMounted()) {\n'
+                '    snapshot_->UnmapAllSnapshots();\n'
+                '  }'
+            )
+            if s.count(h3_old) != 1:
+                print(f'FATAL: h3 anchor count={s.count(h3_old)}'); sys.exit(1)
+            s = s.replace(h3_old, h3_new, 1)
+            done.append('3-guard-unmap-all-snapshots')
+
+            h4_old = (
+                'bool DynamicPartitionControlAndroid::MapAllPartitions() {\n'
+                '  return snapshot_->MapAllSnapshots(kMapSnapshotTimeout);\n'
+                '}'
+            )
+            h4_new = (
+                'bool DynamicPartitionControlAndroid::MapAllPartitions() {\n'
+                '  if (!target_supports_snapshot_ || !ExpectMetadataMounted()) {\n'
+                '    return true;\n'
+                '  }\n'
+                '  return snapshot_->MapAllSnapshots(kMapSnapshotTimeout);\n'
+                '}'
+            )
+            if s.count(h4_old) != 1:
+                print(f'FATAL: h4 anchor count={s.count(h4_old)}'); sys.exit(1)
+            s = s.replace(h4_old, h4_new, 1)
+            done.append('4-guard-map-all-partitions')
+
+            h5_old = (
+                'bool DynamicPartitionControlAndroid::UpdateUsesSnapshotCompression() {\n'
+                '  return GetVirtualAbFeatureFlag().IsEnabled() &&\n'
+                '         snapshot_->UpdateUsesCompression();\n'
+                '}'
+            )
+            h5_new = (
+                'bool DynamicPartitionControlAndroid::UpdateUsesSnapshotCompression() {\n'
+                '  return GetVirtualAbFeatureFlag().IsEnabled() &&\n'
+                '         ExpectMetadataMounted() &&\n'
+                '         snapshot_->UpdateUsesCompression();\n'
+                '}'
+            )
+            if s.count(h5_old) != 1:
+                print(f'FATAL: h5 anchor count={s.count(h5_old)}'); sys.exit(1)
+            s = s.replace(h5_old, h5_new, 1)
+            done.append('5-guard-snapshot-compression-check')
+        else:
+            # fox_16.0+: upstream already has IsIncrementalUpdate & guards;
+            # default skip_snapshot_creation to true and clear metadata_device_ on delete_source.
+            u1_old = 'android::base::GetBoolProperty("ro.virtual_ab.skip_snapshot_creation", false);'
+            u1_new = 'android::base::GetBoolProperty("ro.virtual_ab.skip_snapshot_creation", true);'
+            if s.count(u1_old) != 1:
+                print(f'FATAL: fox_16 u1 anchor count={s.count(u1_old)}'); sys.exit(1)
+            s = s.replace(u1_old, u1_new, 1)
+            done.append('16-default-skip-snapshot-true')
+
+            u2_old = '    if (skip_snapshot_creation) {\n      // Make the code below think that /metadata is not mounted'
+            u2_new = '    if (delete_source) {\n      // Make the code below think that /metadata is not mounted'
+            if s.count(u2_old) != 1:
+                print(f'FATAL: fox_16 u2 anchor count={s.count(u2_old)}'); sys.exit(1)
+            s = s.replace(u2_old, u2_new, 1)
+            done.append('16-clear-metadata-on-delete-source')
+
         io.open(p, 'w', encoding='utf-8', newline='\n').write(s)
-        print('applied: recovery-fallback-disable-snapshot-map')
+        print('applied: ' + ', '.join(done))
         PY
 
         echo "== resulting diff =="
