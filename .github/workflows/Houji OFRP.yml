@@ -382,6 +382,34 @@ jobs:
             s = s.replace(u2_old, u2_new, 1)
             done.append('16-clear-metadata-on-delete-source')
 
+        # Both branches: never overwrite the source slot with an incremental
+        # payload (restores the AOSP guard missing from OrangeFox's fork).
+        g_old = (
+            '    const DeltaArchiveManifest& manifest) {\n'
+            '  TEST_AND_RETURN_FALSE(IsRecovery());\n'
+            '\n'
+            '  LOG(INFO) << "Will overwrite existing partitions. Slot "\n'
+        )
+        g_new = (
+            '    const DeltaArchiveManifest& manifest) {\n'
+            '  TEST_AND_RETURN_FALSE(IsRecovery());\n'
+            '\n'
+            '  if (IsIncrementalUpdate(manifest)) {\n'
+            '    LOG(ERROR) << "Cannot sideload incremental OTA because snapshots cannot "\n'
+            '               << "be created.";\n'
+            '    return false;\n'
+            '  }\n'
+            '\n'
+            '  LOG(INFO) << "Will overwrite existing partitions. Slot "\n'
+        )
+        if 'Cannot sideload incremental OTA' in s:
+            print('NOTE: DeleteSourcePartitions already refuses incremental OTAs.')
+        elif s.count(g_old) == 1:
+            s = s.replace(g_old, g_new, 1)
+            done.append('6-refuse-incremental-delete-source')
+        else:
+            print(f'FATAL: delete-source guard anchor count={s.count(g_old)}'); sys.exit(1)
+
         io.open(p, 'w', encoding='utf-8', newline='\n').write(s)
         print('applied: ' + ', '.join(done))
         PY
